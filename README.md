@@ -4,7 +4,7 @@
 
 - Python 3.8 이상
 
-> [WzComparerR2](https://github.com/seotbeo/WzComparerR2)(seotbeo 포크) 빌드본이 `WzComparerR2/`에 동봉되어 있어 별도로 다운로드할 필요가 없습니다.
+> [WzComparerR2 261116.00](https://github.com/seotbeo/WzComparerR2/releases/tag/m26111600)(seotbeo 포크) 빌드본이 `WzComparerR2/`에 동봉되어 있어 별도로 다운로드할 필요가 없습니다.
 > (.NET Framework 4.6.2 빌드이며, Windows 10/11에는 기본 내장되어 별도 런타임 설치가 필요 없습니다.)
 
 ## 사용 방법
