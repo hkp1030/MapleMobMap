@@ -14,6 +14,7 @@ MAX_MOB_CAPACITY = 40
 
 def load_mob():
     mob_dict = {}
+    linked_mobs = defaultdict(list)
     for path in (DATA_DIR / 'Mob').rglob('*.xml'):
         tree = parse(path)
         root = tree.getroot()
@@ -21,14 +22,27 @@ def load_mob():
         # 해당 몬스터 아이디 구하기
         mob_id = int(root.attrib['name'].split('.')[0])
 
-        # 경험치, 레벨 노드 찾기
+        # 경험치, 레벨, 비행 여부 구하기
         exp_node = root.find('./dir[@name="info"]/int32[@name="exp"]')
         level_node = root.find('./dir[@name="info"]/int32[@name="level"]')
+        link_node = root.find('./dir[@name="info"]/string[@name="link"]')
+        if link_node is not None:
+            linked_mobs[int(link_node.attrib['value'])].append(mob_id)
 
         mob_dict[mob_id] = {
             'exp': int(exp_node.attrib['value']) if exp_node is not None else 0,
             'level': int(level_node.attrib['value']) if level_node is not None else None,
+            'flying': (root.find('./dir[@name="info"]/int32[@name="flySpeed"]') is not None
+                       or root.find('./dir[@name="fly"]') is not None),
         }
+
+    # 파일을 읽은 순서와 관계없이 비행 동작을 공유하는 몬스터까지 반영한다.
+    flying = [mob_id for mob_id, mob in mob_dict.items() if mob['flying']]
+    while flying:
+        source = flying.pop()
+        for mob_id in linked_mobs.pop(source, ()):
+            mob_dict[mob_id]['flying'] = True
+            flying.append(mob_id)
 
     return mob_dict
 
@@ -55,8 +69,8 @@ def find_info_int(root, name, default=0):
     return int(node.attrib['value']) if node is not None else default
 
 
-# 발판(foothold) 경계 사각형으로 맵 크기 계산 (BMS CFieldMan::RestoreFoothold 재현)
-def calc_map_size(root):
+def calc_foothold_size(root):
+    """수용량 계산에 쓰는 발판 경계 크기 (BMS CFieldMan::RestoreFoothold 재현)."""
     mbr_left = float('inf')
     mbr_top = float('inf')
     mbr_right = float('-inf')
@@ -104,14 +118,14 @@ def calc_map_size(root):
     return mbr_right - mbr_left, mbr_bottom - mbr_top
 
 
-def calc_mob_capacity(root, mob_rate, map_size):
+def calc_mob_capacity(root, mob_rate, foothold_size):
     """비교용 수용량. 고정값이 없으면 구형 BMS 면적식을 쓴다."""
     # 고정 수용량이 지정된 맵은 그 값을 그대로 사용
     fixed_capacity = find_info_int(root, 'fixedMobCapacity')
     if fixed_capacity > 0:
         return fixed_capacity
 
-    map_width, map_height = map_size if map_size is not None else (0, 0)
+    map_width, map_height = foothold_size if foothold_size is not None else (0, 0)
     width = max(800, map_width)
     height = max(600, map_height - 450)
     capacity = width * height * Fraction(str(mob_rate)) // 128000
@@ -128,15 +142,32 @@ def use_spawn_points(root, spawn_point_count):
     )
 
 
-# life 노드에서 몬스터 스폰 포인트 (몬스터 아이디, 리젠 주기) 리스트 구하기
-def parse_spawn_points(root):
+def parse_spawns(root, mob_dict):
+    """경험치 계산용 (몬스터 ID, 젠 주기) 목록과 크기 계산용 스폰 좌표를 구한다."""
     spawn_points = []
+    positions = []
     for mob in root.findall('./dir[@name="life"]//string[@name="type"][@value="m"]/..'):
         mob_id = int(mob.find('string[@name="id"]').attrib['value'])
-        mob_time_node = mob.find('int32[@name="mobTime"]')
-        mob_time = int(mob_time_node.attrib['value']) if mob_time_node is not None else 0
-        spawn_points.append((mob_id, mob_time))
-    return spawn_points
+        values = {node.get('name'): node.get('value') for node in mob.findall('int32')}
+        spawn_points.append((mob_id, int(values.get('mobTime', 0))))
+
+        # 지상 몹은 발판 높이, 공중 몹은 공중에 배치된 높이를 우선한다.
+        x = values.get('x')
+        if mob_dict.get(mob_id, {}).get('flying'):
+            y = values.get('y', values.get('cy'))
+        else:
+            y = values.get('cy', values.get('y'))
+        if x is not None and y is not None:
+            positions.append((int(x), int(y)))
+    return spawn_points, positions
+
+
+def calc_spawn_size(positions):
+    """모든 몬스터의 최초 스폰 지점을 감싸는 직사각형의 너비와 높이."""
+    if not positions:
+        return None
+    xs, ys = zip(*positions)
+    return max(xs) - min(xs), max(ys) - min(ys)
 
 
 def parse_spawn_tick(value):
@@ -241,7 +272,7 @@ def load_map(spawn_tick=SPAWN_TICK):
             continue
 
         # 몬스터 없는 맵이면 패스
-        spawn_points = parse_spawn_points(root)
+        spawn_points, positions = parse_spawns(root, mob_dict)
         if not spawn_points:
             continue
 
@@ -258,8 +289,8 @@ def load_map(spawn_tick=SPAWN_TICK):
         # 해당 맵에 있는 몬스터 스폰 포인트 구하기
         map_dict[map_id]['spawnPointCount'] = len(spawn_points)
 
-        # 맵 크기 구하기 (발판이 없어 계산 불가능한 맵은 빈 값)
-        map_size = calc_map_size(root)
+        # CSV에 표시할 크기는 몬스터가 처음 나오는 지점만으로 구한다.
+        map_size = calc_spawn_size(positions)
         if map_size is not None:
             map_dict[map_id]['mapWidth'], map_dict[map_id]['mapHeight'] = map_size
             map_dict[map_id]['mapArea'] = map_size[0] * map_size[1]
@@ -268,8 +299,7 @@ def load_map(spawn_tick=SPAWN_TICK):
             map_dict[map_id]['mapHeight'] = ''
             map_dict[map_id]['mapArea'] = ''
 
-        # 몹 수용량 구하기
-        capacity = calc_mob_capacity(root, mob_rate, map_size)
+        capacity = calc_mob_capacity(root, mob_rate, calc_foothold_size(root))
         map_dict[map_id]['mobCapacity'] = capacity
 
         # 평균 레벨 구하기

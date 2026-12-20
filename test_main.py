@@ -11,12 +11,45 @@ from xml.etree.ElementTree import fromstring
 import main
 
 
+def int_nodes(**values):
+    return ''.join(f'<int32 name="{key}" value="{val}"/>' for key, val in values.items())
+
+
 def field(**values):
-    info = ''.join(f'<int32 name="{key}" value="{val}"/>' for key, val in values.items())
-    return fromstring(f'<dir><dir name="info">{info}</dir></dir>')
+    return fromstring(f'<dir><dir name="info">{int_nodes(**values)}</dir></dir>')
+
+
+def life_entry(mob_id, kind='m', **values):
+    return (f'<dir><string name="type" value="{kind}"/><string name="id" value="{mob_id}"/>'
+            f'{int_nodes(**values)}</dir>')
 
 
 class FieldTest(unittest.TestCase):
+    def test_spawn_size_uses_monster_positions_only(self):
+        root = fromstring(f'''<dir><dir name="life">
+            {life_entry(1, kind='n', x=-9000, cy=5000)}
+            {life_entry(1, x=-4930, y=95, cy=119, rx0=-4988, rx1=-3319)}
+            {life_entry(1, x=-3357, cy=0, mobTime=10)}
+            <dir name="group">{life_entry(2, x=-4000, y=-357, mobTime=-1)}</dir>
+        </dir></dir>''')
+        points, positions = main.parse_spawns(root, {})
+        self.assertEqual(points, [(1, 0), (1, 10), (2, -1)])
+        self.assertEqual(positions, [(-4930, 119), (-3357, 0), (-4000, -357)])
+        self.assertEqual(main.calc_spawn_size(positions), (1573, 476))
+
+    def test_missing_coordinates_do_not_add_a_point_at_the_origin(self):
+        root = fromstring(f'''<dir><dir name="life">
+            {life_entry(1, x=50)}
+            {life_entry(2, y=-70)}
+            {life_entry(3, x=0, cy=30)}
+        </dir></dir>''')
+        points, positions = main.parse_spawns(root, {})
+        self.assertEqual(len(points), 3)
+        self.assertEqual(positions, [(0, 30)])
+        self.assertEqual(main.calc_spawn_size(positions), (0, 0))
+        self.assertEqual(main.calc_spawn_size([(-15, 30), (0, 30), (0, 30)]), (15, 0))
+        self.assertIsNone(main.calc_spawn_size([]))
+
     def test_personal_force_fields_keep_both_estimates(self):
         # 동굴 아랫길, 빛이 약한 여름 4, 비아노스 상부 궤도 1의 덤프 수치
         cases = [
@@ -118,18 +151,27 @@ class ExportTest(unittest.TestCase):
                 (base / directory).mkdir()
             (base / 'String/Map.img.xml').write_text(
                 '<dir><dir><dir name="1"><string name="mapName" value="테스트"/></dir>'
-                '<dir name="2"/></dir></dir>', encoding='utf-8')
-            for mob_id, level, extra in [(1, 60, '<int32 name="exp" value="25"/>'), (2, 80, '')]:
+                '<dir name="2"/><dir name="3"/></dir></dir>', encoding='utf-8')
+            for mob_id, level, extra in [(1, 60, '<int32 name="exp" value="25"/>'),
+                                         (2, 80, '<string name="link" value="0000003"/>'),
+                                         (3, 80, '<string name="link" value="0000004"/>'),
+                                         (4, 80, '<int32 name="flySpeed" value="0"/>')]:
                 (base / f'Mob/{mob_id}.xml').write_text(
                     f'<dir name="{mob_id}.img"><dir name="info">'
                     f'<int32 name="level" value="{level}"/>{extra}</dir></dir>', encoding='utf-8')
-            life = ''.join(f'<dir><string name="type" value="m"/><string name="id" value="{i}"/></dir>'
-                           for i in [1, 1, 2, 2])
-            for map_id, flag in [(1, 1), (2, 0)]:
+            life = ''.join(life_entry(i) for i in [1, 1, 2, 2])
+            flat = ''.join(life_entry(i, x=j * 500, cy=30) for j, i in enumerate([1, 1, 2, 2]))
+            for map_id, flag, entries in [(1, 1, life), (2, 0, flat)]:
                 (base / f'Map/{map_id}.xml').write_text(
                     f'<dir name="{map_id}.img"><dir name="info"><int32 name="barrierArc" value="30"/>'
                     f'<int32 name="individualHuntField" value="{flag}"/></dir>'
-                    f'<dir name="life">{life}</dir></dir>', encoding='utf-8')
+                    f'<dir name="life">{entries}</dir></dir>', encoding='utf-8')
+            (base / 'Map/3.xml').write_text(f'''<dir name="3.img">
+                <dir name="foothold"><dir>{int_nodes(x1=-1020, x2=1020, y1=100, y2=100)}</dir></dir>
+                <dir name="life">
+                    {life_entry(1, x=-250, y=70, cy=100)}
+                    {life_entry(2, x=150, y=-200, cy=100)}
+                </dir></dir>''', encoding='utf-8')
             output = base / 'out.csv'
             with patch.object(main, 'DATA_DIR', base):
                 main.main(['--output', str(output)])
@@ -144,6 +186,12 @@ class ExportTest(unittest.TestCase):
             self.assertEqual(rows['1']['분당 경험치(추정)'], '400')
             self.assertEqual(rows['2']['적용 기준'], '수용량')
             self.assertEqual(rows['2']['분당 경험치(추정)'], '300')
+            size_columns = ['맵 너비', '맵 높이', '맵 면적']
+            self.assertEqual([rows['1'][key] for key in size_columns], ['', '', ''])
+            self.assertEqual([rows['2'][key] for key in size_columns], ['1500', '0', '0'])
+            self.assertEqual([rows['3'][key] for key in size_columns], ['400', '300', '120000'])
+            # 발판 너비 2,000으로 계산한 수용량. 스폰 너비 400을 대입하면 3이 된다.
+            self.assertEqual(rows['3']['몹 수용량'], '9')
             with alternate.open(encoding='utf-8-sig', newline='') as f:
                 rows = {row['ID']: row for row in csv.DictReader(f)}
             self.assertEqual(rows['1']['분당 경험치(추정)'], '428')
