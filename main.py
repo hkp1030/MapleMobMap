@@ -1,19 +1,19 @@
+import argparse
 import csv
 from collections import defaultdict
+from fractions import Fraction
 from pathlib import Path
 from xml.etree.ElementTree import parse
 
 DATA_DIR = Path('data')
+CSV_PATH = Path('맵별 경험치 효율.csv')
 
-SPAWN_TICK = 7.0  # 리젠 틱 주기 (초)
-TICK_ALIGN_DELAY = 3.5  # 리젠 완료 후 다음 틱까지 기대 대기 시간 (SPAWN_TICK / 2)
-REGEN_MULTIPLIER = 1.65  # 리젠 대기 uniform(1.3, 2.0) x mobTime 의 기대 배수
-CAPACITY_CONSTANT = 0.0000078125  # BMS CLifePool::Init 의 수용량 상수 (= 1/128000)
+SPAWN_TICK = 7.5  # 실전 비교용 평균 주기(초). 시간당 480젠 가정
+MAX_MOB_CAPACITY = 40
 
 
-# mob 불러와서 리스트에 담은 후 리턴
 def load_mob():
-    mob_dict = defaultdict(dict)
+    mob_dict = {}
     for path in (DATA_DIR / 'Mob').rglob('*.xml'):
         tree = parse(path)
         root = tree.getroot()
@@ -25,15 +25,10 @@ def load_mob():
         exp_node = root.find('./dir[@name="info"]/int32[@name="exp"]')
         level_node = root.find('./dir[@name="info"]/int32[@name="level"]')
 
-        # 경험치, 레벨이 없는 몬스터는 패스
-        if exp_node is None or level_node is None:
-            continue
-
-        # 해당 몬스터의 레벨과 경험치 구하기
-        exp = int(exp_node.attrib['value'])
-        level = int(level_node.attrib['value'])
-        mob_dict[mob_id]['exp'] = exp
-        mob_dict[mob_id]['level'] = level
+        mob_dict[mob_id] = {
+            'exp': int(exp_node.attrib['value']) if exp_node is not None else 0,
+            'level': int(level_node.attrib['value']) if level_node is not None else None,
+        }
 
     return mob_dict
 
@@ -109,8 +104,8 @@ def calc_map_size(root):
     return mbr_right - mbr_left, mbr_bottom - mbr_top
 
 
-# 맵의 몹 수용량 계산 (BMS CLifePool::Init 재현)
 def calc_mob_capacity(root, mob_rate, map_size):
+    """비교용 수용량. 고정값이 없으면 구형 BMS 면적식을 쓴다."""
     # 고정 수용량이 지정된 맵은 그 값을 그대로 사용
     fixed_capacity = find_info_int(root, 'fixedMobCapacity')
     if fixed_capacity > 0:
@@ -119,7 +114,18 @@ def calc_mob_capacity(root, mob_rate, map_size):
     map_width, map_height = map_size if map_size is not None else (0, 0)
     width = max(800, map_width)
     height = max(600, map_height - 450)
-    return max(1, min(40, int(width * height * mob_rate * CAPACITY_CONSTANT)))
+    capacity = width * height * Fraction(str(mob_rate)) // 128000
+    return max(1, min(MAX_MOB_CAPACITY, capacity))
+
+
+def use_spawn_points(root, spawn_point_count):
+    """개인화 포스 사냥터에서는 지점 수를 우선한다. KMS 1.2.422 공개표 대조 결과."""
+    # 고정 수용량과 공개표의 최대 젠 수(40)를 초과하는 배치는 수용량 기준을 유지한다.
+    if find_info_int(root, 'fixedMobCapacity') > 0 or spawn_point_count > MAX_MOB_CAPACITY:
+        return False
+    return find_info_int(root, 'individualHuntField') == 1 and (
+        find_info_int(root, 'barrierArc') > 0 or find_info_int(root, 'barrierAut') > 0
+    )
 
 
 # life 노드에서 몬스터 스폰 포인트 (몬스터 아이디, 리젠 주기) 리스트 구하기
@@ -133,38 +139,91 @@ def parse_spawn_points(root):
     return spawn_points
 
 
-# 솔로 플레이 + 스폰 즉시 처치 가정의 정상상태 분당 경험치 계산
-def calc_exp_per_minute(spawn_points, mob_dict, capacity):
-    normal_exps = []  # mobTime == 0: 7초 틱마다 수용량 한도까지 스폰
-    timed_spawns = []  # mobTime > 0: 사망 후 mobTime x 1.3~2.0 뒤 리젠
+def parse_spawn_tick(value):
+    try:
+        tick = value if isinstance(value, Fraction) else Fraction(str(value))
+    except (ValueError, ZeroDivisionError):
+        raise ValueError('젠 주기는 양수여야 합니다.') from None
+    if tick <= 0:
+        raise ValueError('젠 주기는 양수여야 합니다.')
+    return tick
+
+
+def timed_spawn_probability(mob_time, tick=SPAWN_TICK):
+    """즉시 처치 후 균등 대기시간을 다음 틱으로 올림한 평균 간격의 역수."""
+    if mob_time <= 0:
+        raise ValueError('시간 젠은 mobTime이 양수인 지점에만 적용합니다.')
+
+    # 대기시간을 틱 단위로 환산해 ceil(x)의 구간 평균을 구한다.
+    # 매번 처치 시점이 틱에 맞춰져 있어 다음 틱까지의 대기는 균등하지 않다.
+    def integrated_ceil(x):
+        n = int(x)
+        return n * (n + 1) // 2 + (x - n) * (n + 1)
+
+    tick = parse_spawn_tick(tick)
+    start = Fraction(13 * mob_time, 10) / tick
+    end = 2 * mob_time / tick
+    return (end - start) / (integrated_ceil(end) - integrated_ceil(start))
+
+
+def timed_spawn_distribution(timed_spawns, tick):
+    """독립적으로 준비된 시간 젠 수별 가중치와 가중 경험치 합을 구한다."""
+    # outcomes[k]는 k개 지점이 준비된 경우의 (정수 가중치 합, 경험치 × 가중치의 합).
+    # 각 지점이 준비된 경우와 대기 중인 경우로 나눠 누적하고 마지막에 한 번만 나눈다.
+    outcomes = [(1, 0)]
+    for exp, mob_time in timed_spawns:
+        p = timed_spawn_probability(mob_time, tick)
+        ready = p.numerator
+        waiting = p.denominator - ready
+        updated = [[0, 0] for _ in range(len(outcomes) + 1)]
+        for count, (weight, total_exp) in enumerate(outcomes):
+            updated[count][0] += weight * waiting
+            updated[count][1] += total_exp * waiting
+            updated[count + 1][0] += weight * ready
+            updated[count + 1][1] += (total_exp + exp * weight) * ready
+        outcomes = updated
+    return outcomes
+
+
+def calc_exp_per_minute(spawn_points, mob_dict, capacity, spawn_tick=SPAWN_TICK):
+    """솔로 즉시 처치 기준 분당 기본 경험치. CSV로 내보낼 때만 정수로 버린다."""
+    tick = parse_spawn_tick(spawn_tick)
+    normal_exps = []
+    timed_spawns = []
     for mob_id, mob_time in spawn_points:
-        # 덤프에 exp 노드가 없는 몬스터는 실제 exp 0 (WZ 기본값 생략)
-        exp = mob_dict[mob_id]['exp'] if mob_id in mob_dict else 0
+        exp = mob_dict.get(mob_id, {}).get('exp', 0)
         if mob_time == 0:
             normal_exps.append(exp)
         elif mob_time > 0:
             timed_spawns.append((exp, mob_time))
         # mobTime == -1 은 맵 리셋 시 1회만 스폰되므로 제외
 
-    # 시간 젠: 스폰 포인트마다 (리젠 대기 + 틱 정렬 대기)당 1마리
-    exp_per_sec = 0.0
-    timed_rate_sum = 0.0
-    for exp, mob_time in timed_spawns:
-        rate = 1 / (REGEN_MULTIPLIER * mob_time + TICK_ALIGN_DELAY)
-        timed_rate_sum += rate
-        exp_per_sec += exp * rate
+    n = len(normal_exps)
+    slots = max(0, int(min(capacity, n + len(timed_spawns))))
+    if not slots:
+        return Fraction(0)
+    if not timed_spawns:
+        return Fraction(sum(normal_exps) * slots, n) * 60 / tick
+    if slots == n + len(timed_spawns):
+        # 자리가 충분하면 지점별 기댓값을 바로 더할 수 있다.
+        timed_exp = sum(exp * timed_spawn_probability(t, tick) for exp, t in timed_spawns)
+        return (sum(normal_exps) + timed_exp) * 60 / tick
 
-    # 일반 젠: 시간 젠이 우선 소비하는 수용량을 제외하고 틱마다 min(수용량, 포인트 수)마리 스폰
-    effective_capacity = max(0.0, capacity - SPAWN_TICK * timed_rate_sum)
-    if normal_exps:
-        avg_exp = sum(normal_exps) / len(normal_exps)
-        exp_per_sec += min(effective_capacity, len(normal_exps)) * avg_exp / SPAWN_TICK
+    normal_avg = Fraction(sum(normal_exps), n) if n else 0
+    outcomes = timed_spawn_distribution(timed_spawns, tick)
+    weighted_exp = 0
+    for count, (weight, timed_exp) in enumerate(outcomes):
+        # 시간 젠 우선. 빈자리가 모자라면 준비된 시간 젠 중 균등하게 선택한다고 가정한다.
+        if count > slots:
+            weighted_exp += Fraction(timed_exp * slots, count)
+        else:
+            weighted_exp += timed_exp + weight * min(n, slots - count) * normal_avg
+    return weighted_exp * 60 / (tick * sum(weight for weight, _ in outcomes))
 
-    return exp_per_sec * 60
 
-
-# map 불러와서 리스트에 담은 후 리턴
-def load_map():
+def load_map(spawn_tick=SPAWN_TICK):
+    """맵 ID별로 비교용 수치 두 가지와 추천 기준을 계산한다."""
+    spawn_tick = parse_spawn_tick(spawn_tick)
     map_dict = defaultdict(dict)
 
     mob_dict = load_mob()
@@ -182,7 +241,8 @@ def load_map():
             continue
 
         # 몬스터 없는 맵이면 패스
-        if root.find('./dir[@name="life"]//string[@name="type"][@value="m"]') is None:
+        spawn_points = parse_spawn_points(root)
+        if not spawn_points:
             continue
 
         # 맵 이름과 거리 이름 구하기
@@ -191,11 +251,11 @@ def load_map():
 
         # 수용량 배율(mobRate) 구하기 (없는 맵은 기본값 1.0)
         mob_rate_node = root.find('./dir[@name="info"]/single[@name="mobRate"]')
-        mob_rate = float(mob_rate_node.attrib['value']) if mob_rate_node is not None else 1.0
+        mob_rate = float(mob_rate_node.attrib['value'] if mob_rate_node is not None
+                         else find_info_int(root, 'mobRate', 1))
         map_dict[map_id]['mobRate'] = mob_rate
 
         # 해당 맵에 있는 몬스터 스폰 포인트 구하기
-        spawn_points = parse_spawn_points(root)
         map_dict[map_id]['spawnPointCount'] = len(spawn_points)
 
         # 맵 크기 구하기 (발판이 없어 계산 불가능한 맵은 빈 값)
@@ -213,34 +273,47 @@ def load_map():
         map_dict[map_id]['mobCapacity'] = capacity
 
         # 평균 레벨 구하기
-        sum_level = 0
-        mob_count = 0
-        for mob_id, _ in spawn_points:
-            if mob_id not in mob_dict:
-                continue
-            sum_level += mob_dict[mob_id]['level']
-            mob_count += 1
-        map_dict[map_id]['avgLevel'] = int(sum_level / mob_count) if mob_count > 0 else 0
+        levels = [mob_dict[mob_id]['level'] for mob_id, _ in spawn_points
+                  if mob_id in mob_dict and mob_dict[mob_id]['level'] is not None]
+        map_dict[map_id]['avgLevel'] = sum(levels) // len(levels) if levels else 0
 
-        # 분당 경험치 구하기 (수용량 기준 / 몬스터 수 기준)
-        map_dict[map_id]['expPerMinCap'] = int(calc_exp_per_minute(spawn_points, mob_dict, capacity))
-        map_dict[map_id]['expPerMinFull'] = int(calc_exp_per_minute(spawn_points, mob_dict, float('inf')))
+        # 수용량이 충분하면 스폰 지점 기준과 동일하다.
+        full = calc_exp_per_minute(spawn_points, mob_dict, len(spawn_points), spawn_tick)
+        capped = full if capacity >= len(spawn_points) else calc_exp_per_minute(
+            spawn_points, mob_dict, capacity, spawn_tick
+        )
+        map_dict[map_id]['expPerMinCap'] = int(capped)
+        map_dict[map_id]['expPerMinFull'] = int(full)
+        by_points = use_spawn_points(root, len(spawn_points))
+        map_dict[map_id]['basis'] = '스폰 지점' if by_points else '수용량'
+        map_dict[map_id]['expPerMin'] = int(full if by_points else capped)
 
     return map_dict
 
 
-def main():
-    map_list = load_map()
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='솔로 즉시 처치 기준 맵별 분당 기본 경험치를 계산합니다.')
+    parser.add_argument('--spawn-tick', default=SPAWN_TICK, metavar='초',
+                        help='평균 젠 주기(초). 기본값 %(default)s')
+    parser.add_argument('--output', type=Path, default=CSV_PATH, metavar='CSV',
+                        help='저장할 CSV 경로. 기본값 %(default)s')
+    args = parser.parse_args(argv)
+    try:
+        tick = parse_spawn_tick(args.spawn_tick)
+    except ValueError as exc:
+        parser.error(str(exc))
+    maps = load_map(tick)
 
-    with open('맵별 경험치 효율.csv', 'w', newline='', encoding='utf-8-sig') as f:
+    with args.output.open('w', newline='', encoding='utf-8-sig') as f:
         writer = csv.writer(f)
         writer.writerow(['ID', '거리 이름', '맵 이름', '평균 레벨', '맵 너비', '맵 높이', '맵 면적',
-                         '수용량 배율', '몹 수용량', '스폰 지점 수', '분당 경험치(수용량 기준)', '분당 경험치(스폰 지점 기준)'])
-        for map_id, data in map_list.items():
+                         '수용량 배율', '몹 수용량', '스폰 지점 수', '분당 경험치(수용량 기준)', '분당 경험치(스폰 지점 기준)',
+                         '적용 기준', '분당 경험치(추정)'])
+        for map_id, data in maps.items():
             writer.writerow([map_id, data['streetName'], data['mapName'], data['avgLevel'],
                              data['mapWidth'], data['mapHeight'], data['mapArea'],
                              data['mobRate'], data['mobCapacity'], data['spawnPointCount'],
-                             data['expPerMinCap'], data['expPerMinFull']])
+                             data['expPerMinCap'], data['expPerMinFull'], data['basis'], data['expPerMin']])
 
 
 if __name__ == '__main__':
